@@ -1,0 +1,529 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.sparse import lil_matrix
+from scipy.sparse.linalg import spsolve
+from scipy.optimize import brentq
+
+MD = 0.9869233e-15
+DIA = 86400.0
+
+#dados de entrada
+phi = 0.2
+h = 10
+k_base = 1e-13
+p_prod = 100e5
+pwf = 100e5
+rw = 0.1
+Swi = 0.2
+Sor = 0.2
+Sinj = 1.0 - Sor
+
+#modelos de permeabilidade relativa: deslocamento pistao e modelo de corey
+fl_pistao = {'modelo': 'linear', 'mu_w': 1e-3, 'mu_o': 1e-3,
+             'Swi': Swi, 'Sor': Sor}
+fl_corey = {'modelo': 'corey', 'mu_w': 1e-3, 'mu_o': 4e-3,
+            'Swi': Swi, 'Sor': Sor, 'krw0': 1.0, 'kro0': 1.0, 'nw': 2, 'no': 2}
+
+
+#funcoes
+
+def perm_relativa(Sw, fl):
+    # duas fases em funcao da saturacao
+    S = (Sw - fl['Swi']) / (1.0 - fl['Sor'] - fl['Swi'])
+    S = np.clip(S, 0.0, 1.0)
+    if fl['modelo'] == 'linear':
+        return S, 1.0 - S
+    return fl['krw0'] * S**fl['nw'], fl['kro0'] * (1.0 - S)**fl['no']
+
+def fluxo_frac(Sw, fl): #flx fracionario da agua
+    krw, kro = perm_relativa(Sw, fl)
+    lamb_w = krw / fl['mu_w']
+    lamb_o = kro / fl['mu_o']
+    return lamb_w / (lamb_w + lamb_o)
+
+def deriv_fluxo_frac(Sw, fl): #dx do flx fracionario por diferenca central
+    d = 1e-5
+    return (fluxo_frac(Sw + d, fl) - fluxo_frac(Sw - d, fl)) / (2 * d)
+
+def mobilidades(Sw, k, fl): # mobilidade da agua e mobilidade total
+    krw, kro = perm_relativa(Sw, fl)
+    lamb_w = krw * k / fl['mu_w']
+    lamb_o = kro * k / fl['mu_o']
+    return lamb_w, lamb_w + lamb_o
+
+def media_harmonica(k1, k2):#k absoluto equivalente
+    if k1 == 0 or k2 == 0:
+        return 0.0
+    return 2 * (k1 * k2) / (k1 + k2)
+
+def coef_faces(Sw, p_mat, k_map, cc, fl, N, M, dx, dy): # coeficientes das faces para a mobilidade total e para a da agua.
+    AT_x = np.zeros((M, N+1))
+    AT_y = np.zeros((M+1, N))
+    Aw_x = np.zeros((M, N+1))
+    Aw_y = np.zeros((M+1, N))
+
+    for j in range(M):
+        for i in range(1, N):
+            k_face = media_harmonica(k_map[j,i-1], k_map[j,i])
+            Sw_up = Sw[j,i-1] if p_mat[j,i-1] >= p_mat[j,i] else Sw[j,i]
+            lw, lT = mobilidades(Sw_up, k_face, fl)
+            AT_x[j,i] = lT / dx**2
+            Aw_x[j,i] = lw / dx**2
+    for j in range(1, M):
+        for i in range(N):
+            k_face = media_harmonica(k_map[j-1,i], k_map[j,i])
+            Sw_up = Sw[j-1,i] if p_mat[j-1,i] >= p_mat[j,i] else Sw[j,i]
+            lw, lT = mobilidades(Sw_up, k_face, fl)
+            AT_y[j,i] = lT / dy**2
+            Aw_y[j,i] = lw / dy**2
+
+    # faces das fronteiras
+    for j in range(M):
+        if cc['oeste']['tipo'] == 'pressao':
+            lw, lT = mobilidades(Sw[j,0], k_map[j,0], fl)
+            AT_x[j,0] = 2.0 * lT / dx**2
+            Aw_x[j,0] = 2.0 * lw / dx**2
+        if cc['leste']['tipo'] == 'pressao':
+            lw, lT = mobilidades(Sw[j,N-1], k_map[j,N-1], fl)
+            AT_x[j,N] = 2.0 * lT / dx**2
+            Aw_x[j,N] = 2.0 * lw / dx**2
+    for i in range(N):
+        if cc['sul']['tipo'] == 'pressao':
+            lw, lT = mobilidades(Sw[0,i], k_map[0,i], fl)
+            AT_y[0,i] = 2.0 * lT / dy**2
+            Aw_y[0,i] = 2.0 * lw / dy**2
+        if cc['norte']['tipo'] == 'pressao':
+            lw, lT = mobilidades(Sw[M-1,i], k_map[M-1,i], fl)
+            AT_y[M,i] = 2.0 * lT / dy**2
+            Aw_y[M,i] = 2.0 * lw / dy**2
+
+    return AT_x, AT_y, Aw_x, Aw_y
+
+def passo_cfl(q_inj, phi, dV, fl, seguranca=0.5): # passo de tempo estavel por CFL
+    faixa = np.linspace(fl['Swi'] + 1e-4, 1.0 - fl['Sor'] - 1e-4, 500)
+    dF_max = max(deriv_fluxo_frac(s, fl) for s in faixa)
+    return seguranca * (phi * dV) / (q_inj * dF_max)
+
+ #IMPES
+def simulador_impes(k_map, pocos, cc, fl, N, M, dx, dy, h, phi,
+                    p0, Sw0, t_final, dt, tempos_campo):
+    n_volumes = N * M
+    passos = int(np.ceil(t_final / dt))
+    dt = t_final / passos
+    passos_campo = [int(round(t / dt)) for t in tempos_campo]
+
+    dV = dx * dy * h
+    Vp = dV * phi
+
+    # raio equivalente e indice de poco
+    req = 0.140365 * np.sqrt(dx**2 + dy**2)
+    WI = (2 * np.pi * h) / np.log(req / rw)
+
+    # dividindo a vazão prescrita
+    n_borda = {'oeste': M, 'leste': M, 'sul': N, 'norte': N}
+
+    p_mat = np.ones((M, N)) * p0
+    Sw = np.ones((M, N)) * Sw0
+
+    vazao_total = []
+    vazao_agua = []
+    vazao_oleo = []
+    acum_agua = []
+    acum_oleo = []
+    vol_agua = 0.0
+    vol_oleo = 0.0
+    campos = {}
+    tempos = []
+
+    for n in range(1, passos + 1):
+
+        #mobilidades nas faces
+        AT_x, AT_y, Aw_x, Aw_y = coef_faces(Sw, p_mat, k_map, cc, fl, N, M, dx, dy)
+
+        #sol. implicita de P
+        A = lil_matrix((n_volumes, n_volumes))
+        b = np.zeros(n_volumes)
+
+        for j in range(M):
+            for i in range(N):
+                p = j * N + i
+                A_W, A_E = AT_x[j,i], AT_x[j,i+1]
+                A_S, A_N = AT_y[j,i], AT_y[j+1,i]
+
+                A[p, p] = A_W + A_E + A_S + A_N
+                if i > 0:   A[p, p-1] = -A_W
+                if i < N-1: A[p, p+1] = -A_E
+                if j > 0:   A[p, p-N] = -A_S
+                if j < M-1: A[p, p+N] = -A_N
+
+        #fonte das condicoes de contorno
+        for lado, idx, coef in [('oeste', [j*N for j in range(M)], AT_x[:,0]),
+                                ('leste', [j*N + N-1 for j in range(M)], AT_x[:,N]),
+                                ('sul',   list(range(N)), AT_y[0,:]),
+                                ('norte', [(M-1)*N + i for i in range(N)], AT_y[M,:])]:
+            if cc[lado]['tipo'] == 'pressao':
+                for c, p in enumerate(idx):
+                    b[p] += coef[c] * cc[lado]['valor']
+            elif cc[lado]['tipo'] == 'vazao':  # a vazao total da fronteira dividida nos volumes
+                for p in idx:
+                    b[p] += cc[lado]['valor'] / (n_borda[lado] * dV)
+
+        # poços
+        for poco in pocos:
+            p_idx = poco['j'] * N + poco['i']
+            if poco['tipo'] == 'P':    # produtor com pressao prescrita
+                _, lT = mobilidades(Sw[poco['j'], poco['i']],
+                                    k_map[poco['j'], poco['i']], fl)
+                A[p_idx, p_idx] += lT * WI / dV
+                b[p_idx] += lT * WI * poco['pwf'] / dV
+            elif poco['tipo'] == 'Q':  # injetor com vazao prescrita
+                b[p_idx] += poco['qw'] / dV
+
+        p_new = spsolve(A.tocsc(), b).reshape((M, N))
+
+        #atualizacao explicita da saturacao
+        _, _, Aw_x, Aw_y = coef_faces(Sw, p_new, k_map, cc, fl, N, M, dx, dy)
+
+        fluxo_w = np.zeros((M, N))
+        for j in range(M):
+            for i in range(N):
+                p_oeste = p_new[j,i-1] if i > 0 else cc['oeste']['valor']
+                p_leste = p_new[j,i+1] if i < N-1 else cc['leste']['valor']
+                p_sul   = p_new[j-1,i] if j > 0 else cc['sul']['valor']
+                p_norte = p_new[j+1,i] if j < M-1 else cc['norte']['valor']
+
+                fluxo_w[j,i] = (Aw_x[j,i]   * (p_oeste - p_new[j,i]) +
+                                Aw_x[j,i+1] * (p_leste - p_new[j,i]) +
+                                Aw_y[j,i]   * (p_sul   - p_new[j,i]) +
+                                Aw_y[j+1,i] * (p_norte - p_new[j,i]))
+
+        #agua que entra pelas fronteiras de vazao prescrita
+        for lado, idx in [('oeste', [(j,0) for j in range(M)]),
+                          ('leste', [(j,N-1) for j in range(M)]),
+                          ('sul',   [(0,i) for i in range(N)]),
+                          ('norte', [(M-1,i) for i in range(N)])]:
+            if cc[lado]['tipo'] == 'vazao':
+                for j, i in idx:
+                    fluxo_w[j,i] += cc[lado]['valor'] / (n_borda[lado] * dV)
+
+        # poços na equacao da saturacao
+        q_t_poco = 0.0
+        q_w_poco = 0.0
+        for poco in pocos:
+            j, i = poco['j'], poco['i']
+            p_idx = j * N + i
+            if poco['tipo'] == 'P':
+                _, lT = mobilidades(Sw[j,i], k_map[j,i], fl)
+                q_prod = lT * WI * (p_new[j,i] - poco['pwf'])   # positiva ao produzir
+                q_w = fluxo_frac(Sw[j,i], fl) * q_prod
+                fluxo_w[j,i] -= q_w / dV
+                q_t_poco += q_prod
+                q_w_poco += q_w
+            elif poco['tipo'] == 'Q':
+                fluxo_w[j,i] += poco['qw'] / dV
+
+        Sw = Sw + (dt / phi) * fluxo_w
+        Sw = np.clip(Sw, fl['Swi'], 1.0 - fl['Sor'])
+
+        # producaopelos poços produtores e pelas fronteras de presso prescrita
+        q_total = q_t_poco
+        q_w_out = q_w_poco
+        for lado, idx, coefT, coefW, sinal in [
+                ('oeste', [(j,0) for j in range(M)], AT_x[:,0], Aw_x[:,0], 1.0),
+                ('leste', [(j,N-1) for j in range(M)], AT_x[:,N], Aw_x[:,N], 1.0),
+                ('sul',   [(0,i) for i in range(N)], AT_y[0,:], Aw_y[0,:], 1.0),
+                ('norte', [(M-1,i) for i in range(N)], AT_y[M,:], Aw_y[M,:], 1.0)]:
+            if cc[lado]['tipo'] == 'pressao':
+                for c, (j, i) in enumerate(idx):
+                    dp = p_new[j,i] - cc[lado]['valor']
+                    q_total += sinal * coefT[c] * dp * dV
+                    q_w_out += sinal * coefW[c] * dp * dV
+
+        vazao_total.append(q_total * DIA)
+        vazao_agua.append(q_w_out * DIA)
+        vazao_oleo.append((q_total - q_w_out) * DIA)
+        vol_agua += q_w_out * dt
+        vol_oleo += (q_total - q_w_out) * dt
+        acum_agua.append(vol_agua)
+        acum_oleo.append(vol_oleo)
+        tempos.append(n * dt)
+
+        if n in passos_campo:
+            campos[tempos_campo[passos_campo.index(n)]] = (np.copy(p_new), np.copy(Sw))
+
+        p_mat = p_new
+
+    saida = {'campos': campos, 'tempos': np.array(tempos),
+             'q_total': np.array(vazao_total), 'q_agua': np.array(vazao_agua),
+             'q_oleo': np.array(vazao_oleo), 'Np_agua': np.array(acum_agua),
+             'Np_oleo': np.array(acum_oleo), 'Sw_final': Sw, 'dt': dt}
+    return saida
+
+
+#solucoes analiticas unidimensionais
+
+def analitica_pistao(x, t, uT, phi, fl):
+    xf = uT * t / (phi * (1.0 - fl['Sor'] - fl['Swi']))
+    return np.where(x < xf, 1.0 - fl['Sor'], fl['Swi'])
+
+def sat_frente(fl):
+    Fw_i = fluxo_frac(fl['Swi'], fl)
+    def g(Sw):
+        return deriv_fluxo_frac(Sw, fl) - (fluxo_frac(Sw, fl) - Fw_i) / (Sw - fl['Swi'])
+    return brentq(g, fl['Swi'] + 1e-3, 1.0 - fl['Sor'] - 1e-3)
+
+def posicao_frente(x, Sw, S_corte): # posicao em que o perfil cruza a saturacao de corte, por interpolacao
+    for i in range(len(x) - 1):
+        if Sw[i] >= S_corte > Sw[i+1]:
+            f = (Sw[i] - S_corte) / (Sw[i] - Sw[i+1])
+            return x[i] + f * (x[i+1] - x[i])
+    return np.nan
+
+def analitica_bl(x, t, uT, phi, fl):#buckley leveret, patamar de injecao, regiao de rarefacao
+    Swf = sat_frente(fl)
+    S_inj = 1.0 - fl['Sor']
+    xf = (uT * t / phi) * deriv_fluxo_frac(Swf, fl)
+    x_inj = (uT * t / phi) * deriv_fluxo_frac(S_inj, fl)
+
+    Sw = np.zeros(len(x))
+    for idx, xi in enumerate(x):
+        if xi <= x_inj:
+            Sw[idx] = S_inj
+        elif xi < xf:
+            alvo = phi * xi / (uT * t)
+            Sw[idx] = brentq(lambda s: deriv_fluxo_frac(s, fl) - alvo,
+                             Swf, S_inj)
+        else:
+            Sw[idx] = fl['Swi']
+    return Sw
+
+
+#casos 1 e 2: deslocamento unidimensional com solucao analitica
+
+L_1d = 100.0
+N_1d, M_1d = 100, 3
+dx_1d = L_1d / N_1d
+dy_1d = 10.0
+q_inj_1d = 4e-4                      #(m3/s)
+A_1d = M_1d * dy_1d * h              # A transversal ao escoamento
+uT_1d = q_inj_1d / A_1d              # v de darcy
+Vp_1d = L_1d * M_1d * dy_1d * h * phi
+k_1d = np.ones((M_1d, N_1d)) * k_base
+x_1d = np.linspace(dx_1d/2, L_1d - dx_1d/2, N_1d)
+
+# injecao de agua a oeste, pressao de producao a leste e fluxo nulo em norte e sul
+cc_1d = {'oeste': {'tipo': 'vazao', 'valor': q_inj_1d},
+         'leste': {'tipo': 'pressao', 'valor': p_prod},
+         'sul':   {'tipo': 'nulo', 'valor': 0.0},
+         'norte': {'tipo': 'nulo', 'valor': 0.0}}
+
+vpi_c1 = [0.15, 0.30, 0.45]
+vpi_c2 = [0.10, 0.20, 0.30]
+t_c1 = [v * Vp_1d / q_inj_1d for v in vpi_c1]
+t_c2 = [v * Vp_1d / q_inj_1d for v in vpi_c2]
+
+dt_c1 = passo_cfl(q_inj_1d, phi, dx_1d*dy_1d*h, fl_pistao)
+dt_c2 = passo_cfl(q_inj_1d, phi, dx_1d*dy_1d*h, fl_corey)
+
+print('caso 1 - deslocamento pistao')
+print('  dt pelo criterio de CFL:', round(dt_c1/DIA, 4), 'dia(s)')
+c1 = simulador_impes(k_1d, [], cc_1d, fl_pistao, N_1d, M_1d, dx_1d, dy_1d, h,
+                     phi, p_prod, Swi, t_c1[-1], dt_c1, t_c1)
+
+print('caso 2 - bukley-leverett')
+print('  dt pelo criterio de CFL:', round(dt_c2/DIA, 4), 'dia(s)')
+print('  saturacao da frente Swf:', round(sat_frente(fl_corey), 4))
+c2 = simulador_impes(k_1d, [], cc_1d, fl_corey, N_1d, M_1d, dx_1d, dy_1d, h,
+                     phi, p_prod, Swi, t_c2[-1], dt_c2, t_c2)
+
+
+#caso 3: dominio 1/2 do five-spot
+
+N, M = 25, 25
+dx, dy = 4.0, 4.0
+q_inj = 1e-3
+p0 = 200e5
+Vp_2d = N * dx * M * dy * h * phi
+k_mapa = np.ones((M, N)) * k_base
+
+# fluxo nulo em todas as fronteiras
+cc_nulo = {'oeste': {'tipo': 'nulo', 'valor': 0.0},
+           'leste': {'tipo': 'nulo', 'valor': 0.0},
+           'sul':   {'tipo': 'nulo', 'valor': 0.0},
+           'norte': {'tipo': 'nulo', 'valor': 0.0}}
+
+# injetor com vazao prescrita em um canto e produtor com pressao prescrita no canto diagonalmente oposto
+pocos_c3 = [{'tipo': 'Q', 'i': 0,    'j': 0,    'qw': q_inj},
+            {'tipo': 'P', 'i': N-1,  'j': M-1,  'pwf': pwf}]
+
+vpi_c3 = [0.10, 0.25, 0.50, 0.80]
+t_c3 = [v * Vp_2d / q_inj for v in vpi_c3]
+dt_c3 = passo_cfl(q_inj, phi, dx*dy*h, fl_corey)
+
+print('caso 3 - 1/2 five-spot')
+print('  dt pelo criterio de CFL:', round(dt_c3/DIA, 4), 'dia(s)')
+c3 = simulador_impes(k_mapa, pocos_c3, cc_nulo, fl_corey, N, M, dx, dy, h,
+                     phi, p0, Swi, t_c3[-1], dt_c3, t_c3)
+
+
+#verificando as solucoes analiticas
+
+print('\nverificacao 1D (saturacao numerica x analitica)')
+S_corte_c1 = 0.5 * ((1.0 - Sor) + Swi)
+S_corte_c2 = 0.5 * (sat_frente(fl_corey) + Swi)
+
+for nome, caso, tempos, fl, analitica, S_corte in [
+        ('caso 1', c1, t_c1, fl_pistao, analitica_pistao, S_corte_c1),
+        ('caso 2', c2, t_c2, fl_corey, analitica_bl, S_corte_c2)]:
+    print(nome)
+    for t in tempos:
+        Sw_num = caso['campos'][t][1][M_1d//2, :]
+        Sw_ana = analitica(x_1d, t, uT_1d, phi, fl)
+        dif = Sw_num - Sw_ana
+        xf_num = posicao_frente(x_1d, Sw_num, S_corte)
+        xf_ana = posicao_frente(x_1d, Sw_ana, S_corte)
+        print('  VPI = %.2f | erro max %.4f | erro rms %.4f | frente num %.1f m'
+              ' x analitica %.1f m (%.1f %%)' %
+              (t * q_inj_1d / Vp_1d, np.abs(dif).max(), np.sqrt((dif**2).mean()),
+               xf_num, xf_ana, abs(xf_num - xf_ana) / xf_ana * 100))
+
+
+#balanco de massa da fase agua
+
+print('\nbalanco de massa da agua')
+for nome, caso, q_in, Vp_blocos, t_fim in [
+        ('caso 1', c1, q_inj_1d, dx_1d*dy_1d*h*phi, t_c1[-1]),
+        ('caso 2', c2, q_inj_1d, dx_1d*dy_1d*h*phi, t_c2[-1]),
+        ('caso 3', c3, q_inj,    dx*dy*h*phi,       t_c3[-1])]:
+    injetado = q_in * t_fim
+    acumulado = Vp_blocos * (caso['Sw_final'] - Swi).sum()
+    produzido = caso['Np_agua'][-1]
+    erro = abs(injetado - acumulado - produzido) / injetado * 100
+    print('%s: injetado = %.1f m3 | retido = %.1f m3 | produzido = %.1f m3 | erro = %.3f %%'
+          % (nome, injetado, acumulado, produzido, erro))
+
+
+#agua no poço produtor do caso 3
+
+idx_bt = np.argmax(c3['q_agua'] > 1e-6)
+vpi_bt = c3['tempos'][idx_bt] * q_inj / Vp_2d
+print('\nirrupcao de agua no produtor (caso 3)')
+print('  VPI = %.3f | tempo = %.1f dias' % (vpi_bt, c3['tempos'][idx_bt]/DIA))
+print('  vazao total = %.1f m3/dia (injetada = %.1f m3/dia)'
+      % (c3['q_total'][-1], q_inj * DIA))
+print('  Np de oleo ao final = %.1f m3 | Np de agua = %.1f m3'
+      % (c3['Np_oleo'][-1], c3['Np_agua'][-1]))
+
+
+#graficos
+
+X1, Y1 = np.meshgrid(x_1d, (np.arange(M_1d) + 0.5)*dy_1d)
+X, Y = np.meshgrid((np.arange(N) + 0.5)*dx, (np.arange(M) + 0.5)*dy)
+x_ana = np.linspace(0, L_1d, 400)
+
+def plota_campos(fig_num, caso, tempos, vpis, titulo, malha):
+    Xm, Ym = malha
+    fig, eixos = plt.subplots(2, len(tempos), figsize=(15, 7), num=fig_num)
+    for idx, t in enumerate(tempos):
+        P, S = caso['campos'][t]
+
+        ax = eixos[0, idx]
+        cf = ax.contourf(Xm, Ym, P/1e5, levels=20, cmap='inferno')
+        ax.set_title('%.0f dia(s) - %.2f VPI' % (t/DIA, vpis[idx]))
+        ax.set_xlabel('x (m)')
+        if idx == 0: ax.set_ylabel('Pressão: y (m)')
+        fig.colorbar(cf, ax=ax, label='bar' if idx == len(tempos)-1 else '')
+
+        ax = eixos[1, idx]
+        cf = ax.contourf(Xm, Ym, S, levels=np.linspace(Swi, 1-Sor, 20), cmap='Blues')
+        ax.set_xlabel('x (m)')
+        if idx == 0: ax.set_ylabel('Saturação: y (m)')
+        fig.colorbar(cf, ax=ax, label='$S_w$' if idx == len(tempos)-1 else '')
+    fig.suptitle(titulo)
+    fig.tight_layout()
+
+# graficos 1 a 3: campos transientes de pressao e saturacao
+plota_campos(1, c1, t_c1, vpi_c1, 'Caso 1: deslocamento pistão', (X1, Y1))
+plota_campos(2, c2, t_c2, vpi_c2, 'Caso 2: Buckley-Leverett', (X1, Y1))
+plota_campos(3, c3, t_c3, vpi_c3, 'Caso 3: 1/2 five-spot', (X, Y))
+
+# grafico 4: curvas de producao e acumulado nos tres casos
+plt.figure(4, figsize=(10, 5))
+plt.subplot(1, 2, 1)
+for caso, cor, rot in [(c1, 'C0', 'Caso 1'), (c2, 'C1', 'Caso 2'), (c3, 'C2', 'Caso 3')]:
+    plt.plot(caso['tempos']/DIA, caso['q_oleo'], color=cor, label=rot + ' - óleo')
+    plt.plot(caso['tempos']/DIA, caso['q_agua'], color=cor, ls='--', label=rot + ' - água')
+plt.title('Vazão de Produção')
+plt.xlabel('Tempo (dias)')
+plt.ylabel('m3/dia')
+plt.grid()
+plt.legend(fontsize=8)
+
+plt.subplot(1, 2, 2)
+for caso, cor, rot in [(c1, 'C0', 'Caso 1'), (c2, 'C1', 'Caso 2'), (c3, 'C2', 'Caso 3')]:
+    plt.plot(caso['tempos']/DIA, caso['Np_oleo'], color=cor, label=rot + ' - óleo')
+    plt.plot(caso['tempos']/DIA, caso['Np_agua'], color=cor, ls='--', label=rot + ' - água')
+plt.title('Produção Acumulada')
+plt.xlabel('Tempo (dias)')
+plt.ylabel('m3')
+plt.grid()
+plt.legend(fontsize=8)
+plt.tight_layout()
+
+# grafico 5: curvas de permeabilidade relativa e fluxo fracionario
+s_plot = np.linspace(Swi, 1.0 - Sor, 200)
+plt.figure(5, figsize=(10, 4))
+plt.subplot(1, 2, 1)
+for fl, estilo, rot in [(fl_pistao, '--', 'idealizada'), (fl_corey, '-', 'Corey')]:
+    krw, kro = perm_relativa(s_plot, fl)
+    plt.plot(s_plot, krw, estilo, color='b', label='$k_{rw}$ - ' + rot)
+    plt.plot(s_plot, kro, estilo, color='r', label='$k_{ro}$ - ' + rot)
+plt.title('Permeabilidade Relativa')
+plt.xlabel('$S_w$')
+plt.ylabel('$k_r$')
+plt.grid()
+plt.legend(fontsize=8)
+
+plt.subplot(1, 2, 2)
+Swf_corey = sat_frente(fl_corey)
+for fl, estilo, rot in [(fl_pistao, '--', 'Pistão'), (fl_corey, '-', 'Corey')]:
+    plt.plot(s_plot, fluxo_frac(s_plot, fl), estilo, label=rot)
+plt.plot([Swi, Swf_corey], [fluxo_frac(Swi, fl_corey), fluxo_frac(Swf_corey, fl_corey)],
+         color='gray', lw=0.9, label='Tangente de Welge')
+plt.scatter([Swf_corey], [fluxo_frac(Swf_corey, fl_corey)], facecolors='none',
+            edgecolors='k', s=40, zorder=3)
+plt.annotate('$S_{wf}$ = %.3f' % Swf_corey, (Swf_corey, fluxo_frac(Swf_corey, fl_corey)),
+             textcoords='offset points', xytext=(8, -12), fontsize=9)
+plt.title('Função Fluxo Fracionário')
+plt.xlabel('$S_w$')
+plt.ylabel('$F_w$')
+plt.grid()
+plt.legend(fontsize=8)
+plt.tight_layout()
+
+# graficos 6 e 7: verificacao da saturacao com as solucoes analiticas
+for fig_num, caso, tempos, vpis, fl, analitica, S_corte, titulo in [
+        (6, c1, t_c1, vpi_c1, fl_pistao, analitica_pistao, S_corte_c1,
+         'Verificação: deslocamento pistão'),
+        (7, c2, t_c2, vpi_c2, fl_corey, analitica_bl, S_corte_c2,
+         'Verificação: Buckley-Leverett')]:
+    plt.figure(fig_num, figsize=(8, 5))
+    marcadores = ['o', 's', '^']
+    for idx, t in enumerate(tempos):
+        Sw_ana = analitica(x_ana, t, uT_1d, phi, fl)
+        plt.plot(x_ana, Sw_ana, color='black', label='Analítica' if idx == 0 else "")
+        plt.scatter(x_1d, caso['campos'][t][1][M_1d//2, :], marker=marcadores[idx],
+                    facecolors='none', edgecolors='r', s=25,
+                    label='Simulador MVF' if idx == 0 else "")
+        xf = posicao_frente(x_ana, Sw_ana, S_corte)
+        plt.annotate('%.0f d' % (t/DIA), (xf, 1 - Sor), fontsize=10,
+                     textcoords='offset points', xytext=(-14, 10))
+    plt.title(titulo + ': saturação ao longo do comprimento')
+    plt.xlabel('Distância x (m)')
+    plt.ylabel('Saturação de água $S_w$')
+    plt.ylim(Swi - 0.05, 1 - Sor + 0.10)
+    plt.grid()
+    plt.legend(loc='upper right')
+    plt.tight_layout()
+
+plt.show()
